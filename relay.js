@@ -236,7 +236,7 @@ function handle(me, m) {
     case "phone_out": {
       // someone took their phone out / put it away: tell the people on the same Minecraft server (3rd person animation)
       const u = users.get(me); if (!u || !u.server) break;
-      const st = Math.max(0, Math.min(2, m.s | 0)); u.phoneOut = st;
+      const st = Math.max(0, Math.min(4, m.s | 0)); u.phoneOut = st;
       for (const [uid, o] of users) if (uid !== me && o.server === u.server) send(uid, { t: "phone_out", id: me, s: st });
       break;
     }

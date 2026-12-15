@@ -21,11 +21,18 @@ const RING_MS = 30000;
 const MAX_THREAD = 200, MAX_HISTORY = 60;
 
 // ---------------------------------------------------------------- storage
-let db = { players: {}, names: {}, numbers: {}, skins: {} };
+let db = { players: {}, names: {}, numbers: {}, skins: {}, videos: [], squads: {} };
 try { db = Object.assign(db, JSON.parse(fs.readFileSync(DATA, "utf8"))); } catch (_) {}
 let dirty = false;
 setInterval(() => { if (dirty) { dirty = false; fs.writeFile(DATA, JSON.stringify(db), () => {}); } }, 10000);
 const save = () => { dirty = true; };
+if (!Array.isArray(db.videos)) db.videos = [];
+if (!db.squads || typeof db.squads !== "object") db.squads = {};
+const VID_DIR = process.env.VIDEO_DIR || path.join(__dirname, "videos");
+try { fs.mkdirSync(VID_DIR, { recursive: true }); } catch (_) {}
+const MAX_VIDEOS = 160, MAX_VIDEO_BYTES = 900 * 1024, CHUNK = 120 * 1024;
+const uploads = new Map(); // owner|vid -> { parts, n, meta, at }
+setInterval(() => { const now = Date.now(); for (const [k, u] of uploads) if (now - u.at > 300000) uploads.delete(k); }, 60000);
 
 function pdata(id) {
   if (!db.players[id]) db.players[id] = { contacts: [], threads: {}, history: [], dnd: false, blocked: [] };
@@ -53,6 +60,14 @@ const isBlocked = (owner, other) => pdata(owner).blocked.includes(other);
 // ---------------------------------------------------------------- live users
 const users = new Map(); // uuid -> { ws, name, server, mic }
 const rooms = new Map(); // room code -> Set of uuids
+function sqList(me) {
+  const mine = Object.values(db.squads).filter((q) => q.members.includes(me));
+  const pub = Object.values(db.squads).filter((q) => q.public && !q.members.includes(me)).sort((a, b) => b.members.length - a.members.length).slice(0, 20);
+  const info = (q) => ({ id: q.id, name: q.name, color: q.color, owner: q.owner, code: q.owner === me ? q.code : (q.public ? q.code : ""), public: q.public,
+    channels: q.channels, members: q.members.slice(0, 60).map((id) => ({ id, name: nameOf(id), online: users.has(id) })), count: q.members.length });
+  send(me, { t: "sq_list", mine: mine.map(info), discover: pub.map((q) => ({ id: q.id, name: q.name, color: q.color, count: q.members.length })) });
+}
+function sqCast(q, o) { for (const id of q.members) send(id, o); }
 function roomCast(code, from, o) {
   const set = rooms.get(code); if (!set) return;
   const msg = Object.assign({ t: "room", room: code, from, name: nameOf(from) }, o);
@@ -273,6 +288,115 @@ function handle(me, m) {
         const d = m.d || {}; if (JSON.stringify(d).length > 30000) break;
         roomCast(code, me, { a: String(m.a || "msg"), d });
       }
+      break;
+    }
+    // ------------------------------------------------ videos (Flicks short clips + Tube videos)
+    case "vid_up": {
+      const vid = String(m.vid || "").replace(/[^a-zA-Z0-9]/g, "").slice(0, 24); if (!vid) break;
+      const n = Math.max(1, Math.min(12, m.n | 0)), i = m.i | 0; if (i < 0 || i >= n) break;
+      const key = me + "|" + vid;
+      let up = uploads.get(key);
+      if (!up) { up = { parts: new Array(n), n, meta: null, at: Date.now() }; uploads.set(key, up); }
+      if (m.meta) up.meta = m.meta;
+      up.parts[i] = String(m.data || "");
+      if (up.parts.filter((x) => x !== undefined).length < n || !up.meta) break;
+      uploads.delete(key);
+      const buf = Buffer.from(up.parts.join(""), "base64");
+      if (buf.length > MAX_VIDEO_BYTES || buf.length < 100) { toast(me, "That video is too big to upload"); break; }
+      fs.writeFile(path.join(VID_DIR, vid + ".bin"), buf, () => {});
+      const mt = up.meta;
+      db.videos.unshift({ id: vid, owner: me, name: nameOf(me), title: String(mt.title || "").slice(0, 120), kind: mt.kind === "long" ? "long" : "short",
+        thumb: String(mt.thumb || "").slice(0, 16000), dur: mt.dur | 0, likes: [], comments: [], views: 0, at: Date.now(), size: buf.length });
+      while (db.videos.length > MAX_VIDEOS) { const old = db.videos.pop(); fs.unlink(path.join(VID_DIR, old.id + ".bin"), () => {}); }
+      save();
+      send(me, { t: "vid_done", vid });
+      break;
+    }
+    case "vid_feed": {
+      const kind = m.kind === "long" ? "long" : "short";
+      let list = db.videos.filter((v) => v.kind === kind);
+      if (m.sort === "mine") list = list.filter((v) => v.owner === me);
+      else if (m.sort === "user") list = list.filter((v) => v.owner === m.user);
+      else if (m.sort === "top") list = list.slice().sort((a, b) => b.likes.length - a.likes.length);
+      send(me, { t: "vid_feed", kind, sort: m.sort || "new", list: list.slice(0, 40).map((v) => ({ id: v.id, owner: v.owner, name: v.name, title: v.title, kind: v.kind,
+        thumb: v.thumb, dur: v.dur, likes: v.likes.length, liked: v.likes.includes(me), comments: v.comments.length, views: v.views, at: v.at })) });
+      break;
+    }
+    case "vid_get": {
+      const v = db.videos.find((x) => x.id === m.vid); if (!v) { send(me, { t: "vid_data", vid: m.vid, i: 0, n: 0, data: "" }); break; }
+      v.views++; save();
+      fs.readFile(path.join(VID_DIR, v.id + ".bin"), (err, buf) => {
+        if (err) { send(me, { t: "vid_data", vid: v.id, i: 0, n: 0, data: "" }); return; }
+        const b64 = buf.toString("base64"), n = Math.ceil(b64.length / CHUNK);
+        for (let i = 0; i < n; i++) send(me, { t: "vid_data", vid: v.id, i, n, data: b64.slice(i * CHUNK, (i + 1) * CHUNK) });
+      });
+      break;
+    }
+    case "vid_like": {
+      const v = db.videos.find((x) => x.id === m.vid); if (!v) break;
+      const had = v.likes.includes(me);
+      if (m.on && !had) { v.likes.push(me); if (v.owner !== me) send(v.owner, { t: "vid_note", text: nameOf(me) + " liked your video", vid: v.id }); }
+      if (!m.on && had) v.likes = v.likes.filter((x) => x !== me);
+      save(); break;
+    }
+    case "vid_comment": {
+      const v = db.videos.find((x) => x.id === m.vid); const text = String(m.text || "").trim().slice(0, 200); if (!v || !text) break;
+      v.comments.push({ from: me, name: nameOf(me), text, at: Date.now() }); if (v.comments.length > 100) v.comments.shift();
+      if (v.owner !== me) send(v.owner, { t: "vid_note", text: nameOf(me) + " commented: " + text, vid: v.id });
+      save();
+      send(me, { t: "vid_comments", vid: v.id, list: v.comments.slice(-50) });
+      break;
+    }
+    case "vid_comments": { const v = db.videos.find((x) => x.id === m.vid); if (v) send(me, { t: "vid_comments", vid: v.id, list: v.comments.slice(-50) }); break; }
+    case "vid_del": {
+      const v = db.videos.find((x) => x.id === m.vid); if (!v || v.owner !== me) break;
+      db.videos = db.videos.filter((x) => x !== v); fs.unlink(path.join(VID_DIR, v.id + ".bin"), () => {}); save();
+      break;
+    }
+
+    // ------------------------------------------------ Squad: group chat servers with channels
+    case "sq_list": sqList(me); break;
+    case "sq_create": {
+      const mine = Object.values(db.squads).filter((q) => q.owner === me).length; if (mine >= 10) { toast(me, "You own 10 servers already"); break; }
+      const id = crypto.randomBytes(6).toString("hex"), code = crypto.randomBytes(3).toString("hex").toUpperCase();
+      db.squads[id] = { id, code, name: String(m.name || "My server").trim().slice(0, 32) || "My server", color: m.color | 0, owner: me, public: !!m.public,
+        members: [me], channels: [{ id: "general", name: "general" }, { id: "clips", name: "clips" }, { id: "memes", name: "memes" }], msgs: {} };
+      save(); sqList(me); break;
+    }
+    case "sq_join": {
+      const q = m.code ? Object.values(db.squads).find((x) => x.code === String(m.code).toUpperCase()) : db.squads[m.id];
+      if (!q || (!m.code && !q.public)) { toast(me, "No server with that invite code"); break; }
+      if (!q.members.includes(me)) { if (q.members.length >= 200) { toast(me, "That server is full"); break; } q.members.push(me); save(); sqCast(q, { t: "sq_msg", id: q.id, ch: "general", m: { from: "", name: "Squad", text: nameOf(me) + " joined the server", at: Date.now() } }); }
+      sqList(me); break;
+    }
+    case "sq_leave": {
+      const q = db.squads[m.id]; if (!q) break;
+      if (q.owner === me) { delete db.squads[q.id]; for (const id of q.members) if (users.has(id)) sqList(id); }
+      else { q.members = q.members.filter((x) => x !== me); sqList(me); }
+      save(); break;
+    }
+    case "sq_chan": {
+      const q = db.squads[m.id]; if (!q || q.owner !== me || q.channels.length >= 15) break;
+      const name = String(m.name || "").toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 20); if (!name) break;
+      if (!q.channels.find((c) => c.id === name)) q.channels.push({ id: name, name });
+      save(); for (const id of q.members) if (users.has(id)) sqList(id); break;
+    }
+    case "sq_hist": {
+      const q = db.squads[m.id]; if (!q || !q.members.includes(me)) break;
+      send(me, { t: "sq_hist", id: q.id, ch: String(m.ch || "general"), msgs: (q.msgs[m.ch] || []).slice(-80) }); break;
+    }
+    case "sq_msg": {
+      const q = db.squads[m.id]; const text = String(m.text || "").trim().slice(0, 400); if (!q || !q.members.includes(me) || !text) break;
+      const ch = String(m.ch || "general"); if (!q.channels.find((c) => c.id === ch)) break;
+      const msg = { from: me, name: nameOf(me), text, at: Date.now() };
+      (q.msgs[ch] = q.msgs[ch] || []).push(msg); if (q.msgs[ch].length > 150) q.msgs[ch].shift();
+      save(); sqCast(q, { t: "sq_msg", id: q.id, ch, sname: q.name, m: msg }); break;
+    }
+    case "look": {
+      // what someone wears (headphones, cap...) for players on the same Minecraft server
+      const u = users.get(me); if (!u || !u.server) break;
+      const lk = String(m.a || "").replace(/[^a-z_]/g, "").slice(0, 24); u.look = lk;
+      for (const [uid, o] of users) if (uid !== me && o.server === u.server) send(uid, { t: "look", id: me, a: lk });
       break;
     }
     case "phone_out": {

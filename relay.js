@@ -31,12 +31,15 @@ function pdata(id) {
   if (!db.players[id]) db.players[id] = { contacts: [], threads: {}, history: [], dnd: false, blocked: [] };
   return db.players[id];
 }
-function number(id) {
+function number(id, cc) {
+  // the number starts with the player's own country code (sent by their client), e.g. +420 for Czechia
+  cc = /^\+\d{1,4}$/.test(String(cc || "")) ? cc : null;
+  if (cc && db.numbers[id] && !db.numbers[id].startsWith(cc + " ")) delete db.numbers[id];
   if (!db.numbers[id]) {
     // same idea as the server mod: a fixed fake number from the UUID
     const h = BigInt("0x" + id.replace(/-/g, "").slice(0, 15));
     const n = (h % 900n) + 100n, a = (h / 1000n) % 1000n, b = (h / 1000000n) % 1000n;
-    db.numbers[id] = `+42 ${n} ${String(a).padStart(3, "0")} ${String(b).padStart(3, "0")}`;
+    db.numbers[id] = `${cc || "+44"} ${n} ${String(a).padStart(3, "0")} ${String(b).padStart(3, "0")}`;
     save();
   }
   return db.numbers[id];
@@ -49,6 +52,12 @@ const isBlocked = (owner, other) => pdata(owner).blocked.includes(other);
 
 // ---------------------------------------------------------------- live users
 const users = new Map(); // uuid -> { ws, name, server, mic }
+const rooms = new Map(); // room code -> Set of uuids
+function roomCast(code, from, o) {
+  const set = rooms.get(code); if (!set) return;
+  const msg = Object.assign({ t: "room", room: code, from, name: nameOf(from) }, o);
+  for (const id of set) if (id !== from) send(id, msg);
+}
 function send(id, o) { const u = users.get(id); if (u && u.ws.readyState === 1) u.ws.send(JSON.stringify(o)); }
 function toast(id, text) { send(id, { t: "toast", text }); }
 
@@ -233,6 +242,39 @@ function handle(me, m) {
     case "discover": discover(me); break;
     case "meet_hidden": d.meetHidden = !!m.on; save(); sync(me); break;
     case "ping": send(me, { t: "pong", ts: m.ts, n: users.size }); break;
+    case "app": {
+      // app-to-app messages (mail, bank transfers, invites...). "toName" lets mail use a username address.
+      let to = String(m.to || "");
+      if (!to && m.toName) to = findByName(String(m.toName)) || "";
+      if (!to) { send(me, { t: "app", app: m.app, from: "", d: { error: "No PocketPhone user called " + m.toName } }); break; }
+      if (to === me && !m.self) break;
+      if (isBlocked(to, me)) break;
+      const o = { t: "app", app: String(m.app || "").slice(0, 32), from: me, name: nameOf(me), d: m.d || {} };
+      if (JSON.stringify(o).length > 60000) break;
+      if (users.has(to)) send(to, o);
+      else { const p = pdata(to); p.inbox = (p.inbox || []).concat([o]).slice(-150); save(); }
+      send(me, { t: "app_ok", app: o.app, to, name: nameOf(to), ref: m.ref || "" });
+      break;
+    }
+    case "room": {
+      // shared live spaces (drawing together, group chats): join / leave / msg broadcast to everyone in the room
+      const code = String(m.room || "").slice(0, 40); if (!code) break;
+      if (m.a === "join") {
+        if (!rooms.has(code)) rooms.set(code, new Set());
+        const set = rooms.get(code); if (set.size >= 24) { toast(me, "That room is full"); break; }
+        set.add(me);
+        send(me, { t: "room", room: code, a: "members", d: { list: [...set].map((id) => ({ id, name: nameOf(id) })) } });
+        roomCast(code, me, { a: "join" });
+      } else if (m.a === "leave") {
+        const set = rooms.get(code); if (set && set.delete(me)) roomCast(code, me, { a: "leave" });
+        if (set && !set.size) rooms.delete(code);
+      } else {
+        const set = rooms.get(code); if (!set || !set.has(me)) break;
+        const d = m.d || {}; if (JSON.stringify(d).length > 30000) break;
+        roomCast(code, me, { a: String(m.a || "msg"), d });
+      }
+      break;
+    }
     case "phone_out": {
       // someone took their phone out / put it away: tell the people on the same Minecraft server (3rd person animation)
       const u = users.get(me); if (!u || !u.server) break;
@@ -294,12 +336,15 @@ wss.on("connection", (ws) => {
       if (!prof) { ws.send(JSON.stringify({ t: "denied", why: "Couldn't verify your Minecraft account" })); return ws.close(); }
       me = dashed(prof.id);
       const old = users.get(me); if (old) try { old.ws.close(4000, "Logged in somewhere else"); } catch (_) {}
-      db.names[me] = prof.name; number(me);
+      db.names[me] = prof.name; number(me, m.cc);
       const tex = (prof.properties || []).find((p) => p.name === "textures");
       if (tex) db.skins[me] = { v: tex.value, s: tex.signature };
       save();
       users.set(me, { ws, name: prof.name, server: String(m.server || ""), mic: false, since: Date.now() });
       ws.send(JSON.stringify({ t: "authed", id: me }));
+      // anything that arrived for them while they were away (mail, money, invites)
+      const inbox = pdata(me).inbox || [];
+      if (inbox.length) { for (const o of inbox) send(me, o); pdata(me).inbox = []; save(); }
       return;
     }
     try { handle(me, m); } catch (e) { console.error(e); }
@@ -308,6 +353,7 @@ wss.on("connection", (ws) => {
   ws.on("close", () => {
     if (!me) return;
     const u = users.get(me); if (!u || u.ws !== ws) return;
+    for (const [code, set] of rooms) { if (set.delete(me)) roomCast(code, me, { a: "leave" }); if (!set.size) rooms.delete(code); }
     if (byPlayer.has(me)) hangUp(me);
     users.delete(me);
     onlineAll();

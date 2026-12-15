@@ -1,0 +1,9 @@
+{
+  "name": "pocketphone-relay",
+  "version": "1.0.0",
+  "description": "Relay so PocketPhone calls/messages work on any Minecraft server",
+  "main": "relay.js",
+  "scripts": { "start": "node relay.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.18.0" }
+}

@@ -57,7 +57,7 @@ function withNames(arr) { return arr.map((e) => putSkin(Object.assign({}, e, { n
 function sync(id) {
   const d = pdata(id);
   send(id, {
-    t: "sync", number: number(id), dnd: d.dnd, voiceMod: true,
+    t: "sync", number: number(id), dnd: d.dnd, voiceMod: true, meetHidden: !!d.meetHidden,
     contacts: withNames(d.contacts), history: withNames(d.history), blocked: d.blocked,
     threads: Object.entries(d.threads).map(([w, m]) => putSkin({ with: w, name: nameOf(w), m }, w)),
   });
@@ -76,6 +76,21 @@ function online(id) {
   send(id, { t: "online", players: list });
 }
 const onlineAll = () => { for (const id of users.keys()) online(id); };
+
+// "Meet": everyone online with PocketPhone right now, anywhere (unless they hid themselves)
+function discover(id) {
+  const me = users.get(id); if (!me) return;
+  const mine = new Set(pdata(id).contacts.map((c) => c.id));
+  const list = [];
+  for (const [uid, u] of users) {
+    if (uid === id) continue;
+    if (pdata(uid).meetHidden && !mine.has(uid)) continue;
+    if (isBlocked(uid, id) || isBlocked(id, uid)) continue;
+    list.push(putSkin({ id: uid, name: u.name, number: number(uid), same: !!me.server && u.server === me.server, busy: byPlayer.has(uid), since: u.since, contact: mine.has(uid) }, uid));
+  }
+  list.sort((a, b) => (b.same - a.same) || (b.since - a.since));
+  send(id, { t: "discover", players: list.slice(0, 150), total: users.size });
+}
 
 function addHistory(owner, other, kind, video, dur) {
   const h = pdata(owner).history;
@@ -215,6 +230,9 @@ function handle(me, m) {
     case "block": d.blocked = d.blocked.filter((x) => x !== m.id); if (m.on) d.blocked.push(m.id); save(); sync(me); break;
     case "clear_history": d.history = []; save(); sync(me); break;
     case "dnd": d.dnd = !!m.on; save(); sync(me); break;
+    case "discover": discover(me); break;
+    case "meet_hidden": d.meetHidden = !!m.on; save(); sync(me); break;
+    case "ping": send(me, { t: "pong", ts: m.ts, n: users.size }); break;
   }
 }
 
@@ -263,7 +281,7 @@ wss.on("connection", (ws) => {
       const tex = (prof.properties || []).find((p) => p.name === "textures");
       if (tex) db.skins[me] = { v: tex.value, s: tex.signature };
       save();
-      users.set(me, { ws, name: prof.name, server: String(m.server || ""), mic: false });
+      users.set(me, { ws, name: prof.name, server: String(m.server || ""), mic: false, since: Date.now() });
       ws.send(JSON.stringify({ t: "authed", id: me }));
       return;
     }

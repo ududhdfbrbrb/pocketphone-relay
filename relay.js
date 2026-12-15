@@ -233,6 +233,16 @@ function handle(me, m) {
     case "discover": discover(me); break;
     case "meet_hidden": d.meetHidden = !!m.on; save(); sync(me); break;
     case "ping": send(me, { t: "pong", ts: m.ts, n: users.size }); break;
+    case "chess": {
+      // chess between two players: invites, moves and results are passed straight through
+      const to = String(m.to || "");
+      if (!to || to === me || isBlocked(to, me)) break;
+      if (!users.has(to)) { if (m.a === "invite") toast(me, nameOf(to) + " isn't online"); break; }
+      const o = putSkin({ t: "chess", from: me, name: nameOf(me) }, me);
+      for (const k of ["a", "g", "m", "w"]) if (m[k] !== undefined) o[k] = typeof m[k] === "string" ? m[k].slice(0, 40) : m[k];
+      send(to, o);
+      break;
+    }
   }
 }
 

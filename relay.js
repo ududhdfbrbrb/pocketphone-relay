@@ -30,7 +30,7 @@ if (!Array.isArray(db.videos)) db.videos = [];
 if (!db.squads || typeof db.squads !== "object") db.squads = {};
 const VID_DIR = process.env.VIDEO_DIR || path.join(__dirname, "videos");
 try { fs.mkdirSync(VID_DIR, { recursive: true }); } catch (_) {}
-const MAX_VIDEOS = 160, MAX_VIDEO_BYTES = 900 * 1024, CHUNK = 120 * 1024;
+const MAX_VIDEOS = 120, MAX_VIDEO_BYTES = 8 * 1024 * 1024, MAX_TOTAL_BYTES = 700 * 1024 * 1024, CHUNK = 120 * 1024;
 const uploads = new Map(); // owner|vid -> { parts, n, meta, at }
 setInterval(() => { const now = Date.now(); for (const [k, u] of uploads) if (now - u.at > 300000) uploads.delete(k); }, 60000);
 
@@ -63,7 +63,7 @@ const rooms = new Map(); // room code -> Set of uuids
 function sqList(me) {
   const mine = Object.values(db.squads).filter((q) => q.members.includes(me));
   const pub = Object.values(db.squads).filter((q) => q.public && !q.members.includes(me)).sort((a, b) => b.members.length - a.members.length).slice(0, 20);
-  const info = (q) => ({ id: q.id, name: q.name, color: q.color, owner: q.owner, code: q.owner === me ? q.code : (q.public ? q.code : ""), public: q.public,
+  const info = (q) => ({ id: q.id, name: q.name, color: q.color, owner: q.owner, code: q.code, public: q.public,
     channels: q.channels, members: q.members.slice(0, 60).map((id) => ({ id, name: nameOf(id), online: users.has(id) })), count: q.members.length });
   send(me, { t: "sq_list", mine: mine.map(info), discover: pub.map((q) => ({ id: q.id, name: q.name, color: q.color, count: q.members.length })) });
 }
@@ -209,11 +209,70 @@ function hangUp(p) {
   finish(c, "Call ended", "Call ended");
 }
 
+// the owner's phone keeps a copy of likes / comments on their videos (so they survive a relay restart)
+function vidStats(owner) {
+  if (!users.has(owner)) return;
+  const list = db.videos.filter((v) => v.owner === owner).map((v) => ({ id: v.id, likes: v.likes, comments: v.comments.slice(-100), views: v.views, title: v.title, at: v.at }));
+  send(owner, { t: "vid_stats", list });
+}
+const str = (x, n) => String(x == null ? "" : x).slice(0, n);
+const isId = (x) => typeof x === "string" && /^[0-9a-f-]{32,36}$/i.test(x);
+function learnName(id, n) { if (isId(id) && n && !db.names[id]) db.names[id] = str(n, 16); }
+
+// a phone handing back what it remembers, after the relay restarted and forgot everything
+function restore(me, m) {
+  const d = pdata(me);
+  const pd = m.pd;
+  if (pd && typeof pd === "object" && !d.contacts.length && !Object.keys(d.threads).length && !d.history.length) {
+    d.contacts = (Array.isArray(pd.contacts) ? pd.contacts : []).filter((c) => c && isId(c.id) && c.id !== me).slice(0, 300)
+      .map((c) => { learnName(c.id, c.name); return { id: c.id, nick: str(c.nick, 32), fav: !!c.fav }; });
+    d.threads = {};
+    for (const t of (Array.isArray(pd.threads) ? pd.threads : []).slice(0, 100)) {
+      if (!t || !isId(t.with) || !Array.isArray(t.m)) continue;
+      learnName(t.with, t.name);
+      d.threads[t.with] = t.m.slice(-MAX_THREAD).map((x) => ({ me: !!x.me, text: str(x.text, 500), time: +x.time || 0, read: !!x.read }));
+    }
+    d.history = (Array.isArray(pd.history) ? pd.history : []).filter((h) => h && isId(h.id)).slice(-MAX_HISTORY)
+      .map((h) => { learnName(h.id, h.name); return { id: h.id, kind: str(h.kind, 10), video: !!h.video, time: +h.time || 0, dur: +h.dur || 0 }; });
+    d.blocked = (Array.isArray(pd.blocked) ? pd.blocked : []).filter(isId).slice(0, 300);
+    d.dnd = !!pd.dnd; d.meetHidden = !!pd.meetHidden;
+    save();
+  }
+  const missing = [];
+  for (const v of (Array.isArray(m.vids) ? m.vids : []).slice(0, 80)) {
+    const id = str(v && v.vid, 24).replace(/[^a-zA-Z0-9]/g, "");
+    if (id && !db.videos.find((x) => x.id === id)) missing.push(id);
+  }
+  if (missing.length) send(me, { t: "vid_missing", list: missing });
+  let sq = false;
+  for (const q of (Array.isArray(m.sq) ? m.sq : []).slice(0, 40)) {
+    if (!q || typeof q.id !== "string" || !/^[0-9a-f]{6,24}$/.test(q.id) || db.squads[q.id]) continue;
+    const members = (Array.isArray(q.members) ? q.members : []).map((x) => { const id = x && (x.id || x); if (x && x.name) learnName(id, x.name); return id; }).filter(isId);
+    if (!members.includes(me)) members.push(me);
+    let code = str(q.code, 8).toUpperCase().replace(/[^0-9A-F]/g, "");
+    if (!code || Object.values(db.squads).some((x) => x.code === code)) code = crypto.randomBytes(3).toString("hex").toUpperCase();
+    const channels = (Array.isArray(q.channels) ? q.channels : []).filter((c) => c && c.id).slice(0, 15)
+      .map((c) => ({ id: str(c.id, 20).toLowerCase().replace(/[^a-z0-9-]/g, "-"), name: str(c.name || c.id, 20) }));
+    if (!channels.length) channels.push({ id: "general", name: "general" });
+    const msgs = {};
+    if (q.msgs && typeof q.msgs === "object") for (const ch of channels) {
+      const arr = q.msgs[ch.id]; if (!Array.isArray(arr)) continue;
+      msgs[ch.id] = arr.slice(-150).map((x) => ({ from: str(x.from, 36), name: str(x.name, 16), text: str(x.text, 400), at: +x.at || 0 }));
+    }
+    db.squads[q.id] = { id: q.id, code, name: str(q.name, 32) || "My server", color: q.color | 0, owner: members.includes(q.owner) ? q.owner : me,
+      public: !!q.public, members: [...new Set(members)].slice(0, 200), channels, msgs };
+    sq = true;
+  }
+  if (sq) { save(); sqList(me); }
+  vidStats(me);
+}
+
 // ---------------------------------------------------------------- messages from phones
 function handle(me, m) {
   const d = pdata(me);
   switch (m.t) {
     case "hello": sync(me); onlineAll(); callers(); break;
+    case "restore": restore(me, m); break;
     case "call": startCall(me, m.to, !!m.video); break;
     case "call_number": { const id = findByNumber(m.number || "") || findByName(m.number || ""); if (id) startCall(me, id, !!m.video); else toast(me, "Number not found"); break; }
     case "accept": { const c = byPlayer.get(me); if (c && !c.active && c.callee === me) { c.active = true; c.since = Date.now(); c.camCallee = c.video && !!m.video; clearTimeout(c.timer); state(c); } break; }
@@ -293,7 +352,7 @@ function handle(me, m) {
     // ------------------------------------------------ videos (Flicks short clips + Tube videos)
     case "vid_up": {
       const vid = String(m.vid || "").replace(/[^a-zA-Z0-9]/g, "").slice(0, 24); if (!vid) break;
-      const n = Math.max(1, Math.min(12, m.n | 0)), i = m.i | 0; if (i < 0 || i >= n) break;
+      const n = Math.max(1, Math.min(100, m.n | 0)), i = m.i | 0; if (i < 0 || i >= n) break;
       const key = me + "|" + vid;
       let up = uploads.get(key);
       if (!up) { up = { parts: new Array(n), n, meta: null, at: Date.now() }; uploads.set(key, up); }
@@ -303,13 +362,20 @@ function handle(me, m) {
       uploads.delete(key);
       const buf = Buffer.from(up.parts.join(""), "base64");
       if (buf.length > MAX_VIDEO_BYTES || buf.length < 100) { toast(me, "That video is too big to upload"); break; }
+      if (db.videos.find((x) => x.id === vid)) { send(me, { t: "vid_done", vid, restored: true }); break; }
       fs.writeFile(path.join(VID_DIR, vid + ".bin"), buf, () => {});
-      const mt = up.meta;
-      db.videos.unshift({ id: vid, owner: me, name: nameOf(me), title: String(mt.title || "").slice(0, 120), kind: mt.kind === "long" ? "long" : "short",
-        thumb: String(mt.thumb || "").slice(0, 16000), dur: mt.dur | 0, likes: [], comments: [], views: 0, at: Date.now(), size: buf.length });
-      while (db.videos.length > MAX_VIDEOS) { const old = db.videos.pop(); fs.unlink(path.join(VID_DIR, old.id + ".bin"), () => {}); }
+      const mt = up.meta, back = !!mt.restore;   // "restore": the owner putting back a video the relay lost
+      const ids = (a) => (Array.isArray(a) ? a : []).filter((x) => typeof x === "string").slice(0, 2000);
+      const v = { id: vid, owner: me, name: nameOf(me), title: String(mt.title || "").slice(0, 120), kind: mt.kind === "long" ? "long" : "short",
+        thumb: String(mt.thumb || "").slice(0, 16000), dur: mt.dur | 0, likes: back ? ids(mt.likes) : [], views: back ? Math.max(0, mt.views | 0) : 0,
+        comments: back ? (Array.isArray(mt.comments) ? mt.comments : []).slice(-100).map((c) => ({ from: String(c.from || ""), name: String(c.name || "").slice(0, 16), text: String(c.text || "").slice(0, 200), at: +c.at || 0 })) : [],
+        at: back && +mt.at > 0 && +mt.at <= Date.now() ? +mt.at : Date.now(), size: buf.length };
+      db.videos.push(v);
+      db.videos.sort((a, b) => b.at - a.at);
+      let total = db.videos.reduce((t, x) => t + (x.size || 0), 0);
+      while (db.videos.length > MAX_VIDEOS || (total > MAX_TOTAL_BYTES && db.videos.length > 1)) { const old = db.videos.pop(); total -= old.size || 0; fs.unlink(path.join(VID_DIR, old.id + ".bin"), () => {}); }
       save();
-      send(me, { t: "vid_done", vid });
+      send(me, { t: "vid_done", vid, restored: back });
       break;
     }
     case "vid_feed": {
@@ -337,13 +403,13 @@ function handle(me, m) {
       const had = v.likes.includes(me);
       if (m.on && !had) { v.likes.push(me); if (v.owner !== me) send(v.owner, { t: "vid_note", text: nameOf(me) + " liked your video", vid: v.id }); }
       if (!m.on && had) v.likes = v.likes.filter((x) => x !== me);
-      save(); break;
+      save(); vidStats(v.owner); break;
     }
     case "vid_comment": {
       const v = db.videos.find((x) => x.id === m.vid); const text = String(m.text || "").trim().slice(0, 200); if (!v || !text) break;
       v.comments.push({ from: me, name: nameOf(me), text, at: Date.now() }); if (v.comments.length > 100) v.comments.shift();
       if (v.owner !== me) send(v.owner, { t: "vid_note", text: nameOf(me) + " commented: " + text, vid: v.id });
-      save();
+      save(); vidStats(v.owner);
       send(me, { t: "vid_comments", vid: v.id, list: v.comments.slice(-50) });
       break;
     }
